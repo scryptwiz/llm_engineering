@@ -38,41 +38,33 @@ def create_utility_heatmap(data: pd.DataFrame, x_label: str, y_label: str, title
     # Sort by values (highest first) and reshape for heatmap
     sorted_pairs = sorted(zip(data.values[0], data.columns), reverse=False)
     sorted_values, sorted_labels = zip(*sorted_pairs) if sorted_pairs else ([], [])
-    
+
+    _, max_label = max(sorted_pairs) if sorted_pairs else (None, None)
+    display_labels = [
+        f"{label}  ★ Recommended" if label == max_label else label for label in sorted_labels
+    ]
+
     # Reshape values as list of lists for heatmap (each action gets one row)
     z_values = [[val] for val in sorted_values]
     text_values = [[val] for val in sorted_values]
 
-    _, max_label = max(sorted_pairs) if sorted_pairs else None
-
     fig = go.Figure(data=go.Heatmap(
         z=z_values,
         x=[''],  # Single column, empty label
-        y=sorted_labels,  # Action names on y-axis (sorted by value)
+        y=display_labels,  # Action names on y-axis (sorted by value)
         colorscale=[(0, "red"), (1, "green")],
         showscale=False,
         text=text_values,  # Show values on cells
         texttemplate='%{text:.2f}',  # Format as 2 decimal places
         textfont={"size": 14}
     ))
-    
-    if max_label:
-        fig.add_annotation(
-            x=0.5, y=max_label,  # Position at the heatmap cell
-            text=" ★ Recommended Action",
-            showarrow=False,  # No arrow
-            xanchor="left",  # Anchor text to the left, so it appears to the right
-            font=dict(size=11, color="black", weight="bold"),
-            borderwidth=2,
-            borderpad=4
-        )
-    
+
     fig.update_layout(
         title=title,
         showlegend=False,
         height=max(60 * len(data.columns), 120),
         width=500,  # Fixed width to fit content
-        margin=dict(t=40, b=20, l=120, r=150),  # Increased right margin for annotation
+        margin=dict(t=40, b=20, l=160, r=24),
         xaxis=dict(
             showticklabels=False,
             showgrid=False,
@@ -195,8 +187,22 @@ if 'parsed_data' not in st.session_state:
     st.session_state.parsed_data = None
 if 'case_name' not in st.session_state:
     st.session_state.case_name = None
+if 'case_text' not in st.session_state:
+    st.session_state.case_text = None
 if 'show_logs' not in st.session_state:
     st.session_state.show_logs = False
+
+
+def _collect_evidence(variables, bn) -> dict:
+    """Read evidence selectbox values from the current session."""
+    evidence = {}
+    for var in variables:
+        if var == "Decision":
+            continue
+        selected = st.session_state.get(f"evidence_{var}", "None")
+        if selected and selected != "None":
+            evidence[var] = selected
+    return evidence
 
 st.markdown(f"# {APP_CONFIG['title']}")
 st.markdown("*AI-powered decision analysis using Bayesian Networks (pyAgrum)")
@@ -251,6 +257,7 @@ with col_center:
                 st.session_state.bn = bn
                 st.session_state.parsed_data = parsed_data
                 st.session_state.case_name = case_name
+                st.session_state.case_text = case_text.strip()
                 
                 st.success("Case analyzed successfully! Please check the inferred network structure and CPTs on the left side before moving forward.")
                 
@@ -267,18 +274,75 @@ if st.session_state.bn is not None:
     variables = bn.get_variables()
     
     st.markdown("---")
-    
-    # Create main layout: left column for analysis, right column for network/CPTs
+
+    # Evidence widgets (must render before utilities use session state)
+    with st.expander("Set evidence (optional)", expanded=False):
+        st.markdown("**Known variable states**")
+        evidence_cols = st.columns(2)
+        for i, var in enumerate(variables):
+            if var == "Decision":
+                continue
+            with evidence_cols[i % 2]:
+                states = bn.get_states(var)
+                st.selectbox(
+                    f"**{var}:**",
+                    options=["None"] + states,
+                    key=f"evidence_{var}",
+                )
+    evidence = _collect_evidence(variables, bn)
+    if evidence:
+        st.info(f"**Current evidence:** {', '.join(f'{k}={v}' for k, v in evidence.items())}")
+
+    has_utilities = "utilities" in st.session_state.parsed_data["bn-data"]
+    if has_utilities:
+        case_config = st.session_state.parsed_data["bn-data"]["utilities"]
+        outcome_var = case_config["outcome_var"]
+        actions = case_config["actions"]
+
+        biz_col, rec_col = st.columns([1, 1], gap="small")
+        with biz_col:
+            st.markdown("### Business info")
+            if st.session_state.case_name:
+                st.markdown(f"**{st.session_state.case_name}**")
+            if st.session_state.case_text:
+                st.markdown(st.session_state.case_text)
+        with rec_col:
+            st.markdown("### Recommended action")
+            if outcome_var in variables:
+                try:
+                    eus = bn.compute_expected_utilities(
+                        outcome_var, actions, evidence if evidence else None
+                    )
+                    fig = create_utility_heatmap(
+                        data=pd.DataFrame([eus]),
+                        x_label="Expected Utility",
+                        y_label="Action",
+                        title="Expected Utilities",
+                    )
+                    st.plotly_chart(fig, width="content", key="expected_utilities_heatmap")
+                except ValueError as e:
+                    st.error(f"Cannot compute utilities: {str(e)}")
+                    st.info(f"The LLM generated states: {bn.get_states(outcome_var)}")
+                    st.info(
+                        f"Expected states in predefined utilities: "
+                        f"{list(actions[list(actions.keys())[0]].keys())}"
+                    )
+            else:
+                st.warning(
+                    f"Outcome variable '{outcome_var}' not found in parsed BN. "
+                    "Cannot compute utilities."
+                )
+    else:
+        st.info("Tip: For custom cases, define utilities manually to enable decision analysis.")
+
+    # Create main layout: left column for network/CPTs, right column for analysis charts
     col_left, col_right = st.columns([1, 2])
-    
+
     with col_right:
         st.markdown("## Analysis")
-        st.markdown("")
-        
+
         # Marginal probabilities
         with st.expander("### Marginal Probabilities", expanded=False):
-            st.markdown("")
-            
             for var in variables:
                 marginal = bn.get_marginal(var)
                 
@@ -293,81 +357,28 @@ if st.session_state.bn is not None:
                     stacked=False
                 )
                 st.plotly_chart(fig, width='stretch', key=f"marginal_bar_{var}")
-                st.markdown("")
-        
+
         # Query with Evidence
-        with st.expander("### Query with Evidence", expanded=True):
-            st.markdown("")
-            
-            st.markdown("**Set Evidence (Known Status)**")
-            evidence = {}
-            cols = st.columns(2)
-            for i, var in enumerate(variables):
-                with cols[i % 2]:
-                    if var == 'Decision':
-                        continue  # Skip decision variable for evidence setting
-                    else:
-                        states = bn.get_states(var)
-                        selected_state = st.selectbox(
-                            f"**{var}:**",
-                            options=["None"] + states,
-                            key=f"evidence_{var}"
-                        )
-                        if selected_state != "None":
-                            evidence[var] = selected_state
-            if evidence:
-                st.markdown("")
-                st.info(f"**Current Evidence:** {', '.join([f'{k}={v}' for k, v in evidence.items()])}")
-                
-                query_vars = [v for v in variables if v not in evidence and v != "Decision"]
-                if query_vars:
-                    query_var = st.selectbox("Query variable:", query_vars)
-                    posterior = bn.get_posterior([query_var], evidence)[query_var]
-                    
-                    st.markdown(f"**P({query_var} | Evidence)**")
+        with st.expander("### Query with Evidence", expanded=False):
+            query_vars = [v for v in variables if v not in evidence and v != "Decision"]
+            if not evidence:
+                st.caption("Set evidence above to run a conditional query.")
+            elif query_vars:
+                query_var = st.selectbox("Query variable:", query_vars)
+                posterior = bn.get_posterior([query_var], evidence)[query_var]
 
-                    # Horizontal bar chart
-                    fig = create_horizontal_bar(
-                        labels=list(posterior.keys()),
-                        values=list(posterior.values()),
-                        value_format=".4f",
-                        value_label="Probability",
-                        stacked=False
-                    )
-                    st.plotly_chart(fig, width='stretch', key=f"query_bar_{query_var}")
+                st.markdown(f"**P({query_var} | Evidence)**")
+                fig = create_horizontal_bar(
+                    labels=list(posterior.keys()),
+                    values=list(posterior.values()),
+                    value_format=".4f",
+                    value_label="Probability",
+                    stacked=False,
+                )
+                st.plotly_chart(fig, width="stretch", key=f"query_bar_{query_var}")
 
-        # Decision Analysis (for predefined cases with known utilities)
-        if 'utilities' in st.session_state.parsed_data['bn-data']:
-            with st.expander("### Action Recommendation", expanded=True):
-                st.markdown("")
-
-                case_config = st.session_state.parsed_data['bn-data']['utilities']
-                outcome_var = case_config["outcome_var"]
-                actions = case_config["actions"]
-                
-                # Check if outcome variable exists in BN
-                if outcome_var in variables:
-                    try:
-                        # Compute expected utilities
-                        eus = bn.compute_expected_utilities(outcome_var, actions, evidence if evidence else None)
-                        
-                        fig = create_utility_heatmap(
-                            data=pd.DataFrame([eus]),
-                            x_label="Expected Utility", y_label="Action", title="Expected Utilities")
-                        st.plotly_chart(fig, width='content', key="expected_utilities_heatmap")
-
-                    except ValueError as e:
-                        st.error(f"Cannot compute utilities: {str(e)}")
-                        st.info(f"The LLM generated states: {bn.get_states(outcome_var)}")
-                        st.info(f"Expected states in predefined utilities: {list(actions[list(actions.keys())[0]].keys())}")
-                else:
-                    st.warning(f"Outcome variable '{outcome_var}' not found in parsed BN. Cannot compute utilities.")
-        else:
-            st.info("Tip: For custom cases, define utilities manually to enable decision analysis.")
-        
     with col_left:
         with st.container(border=True):
-            # Network Structure
             st.markdown("## Network Structure")
             import pyagrum as gum
             

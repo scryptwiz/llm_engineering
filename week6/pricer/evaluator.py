@@ -193,24 +193,50 @@ class Tester:
         fig.show()
 
     def report(self):
-        average_error = sum(self.errors) / self.size
+        if not self.errors:
+            print(f"{RED}No results to report.{RESET}")
+            return
+        n = len(self.errors)
+        average_error = sum(self.errors) / n
         mse = mean_squared_error(self.truths, self.guesses)
         r2 = r2_score(self.truths, self.guesses) * 100
-        title = f"{self.title} results<br><b>Error:</b> ${average_error:,.2f} <b>MSE:</b> {mse:,.0f} <b>r²:</b> {r2:.1f}%"
+        title = f"{self.title} results (n={n})<br><b>Error:</b> ${average_error:,.2f} <b>MSE:</b> {mse:,.0f} <b>r²:</b> {r2:.1f}%"
         self.error_trend_chart()
         self.chart(title)
 
+    @staticmethod
+    def _is_rate_limit_error(exc: BaseException) -> bool:
+        name = type(exc).__name__
+        text = str(exc)
+        return "RateLimit" in name or "429" in text or "RESOURCE_EXHAUSTED" in text
+
+    def _record(self, title, guess, truth, error, color):
+        self.titles.append(title)
+        self.guesses.append(guess)
+        self.truths.append(truth)
+        self.errors.append(error)
+        self.colors.append(color)
+        print(f"{COLOR_MAP[color]}${error:.0f} ", end="")
+
     def run(self):
-        with ThreadPoolExecutor(max_workers=self.workers) as ex:
-            for title, guess, truth, error, color in tqdm(
-                ex.map(self.run_datapoint, range(self.size)), total=self.size
-            ):
-                self.titles.append(title)
-                self.guesses.append(guess)
-                self.truths.append(truth)
-                self.errors.append(error)
-                self.colors.append(color)
-                print(f"{COLOR_MAP[color]}${error:.0f} ", end="")
+        if self.workers <= 1:
+            for i in tqdm(range(self.size), total=self.size):
+                try:
+                    self._record(*self.run_datapoint(i))
+                except Exception as e:
+                    if self._is_rate_limit_error(e):
+                        print(
+                            f"\n{RED}Stopped: API quota exceeded after {len(self.errors)}/{self.size} items. "
+                            f"Gemini free tier is ~20 requests/day per model — use size=20 or wait for reset.{RESET}"
+                        )
+                        break
+                    raise
+        else:
+            with ThreadPoolExecutor(max_workers=self.workers) as ex:
+                for title, guess, truth, error, color in tqdm(
+                    ex.map(self.run_datapoint, range(self.size)), total=self.size
+                ):
+                    self._record(title, guess, truth, error, color)
         self.report()
 
 
